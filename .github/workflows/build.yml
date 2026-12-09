@@ -168,7 +168,7 @@ jobs:
           # Archive from *inside* payload: `7z a out.zip payload/*` stores the entries as
           # payload/BUILD-INFO.txt, which broke the extract assertions on the first real run.
           (cd payload && 7z a -tzip -mem=AES256 -mx=9 "-p$PASS" "../$NAME.zip" \
-            "BUILD-INFO.txt" "QMCE.Host" >/dev/null)
+            "BUILD-INFO.txt" "QMCE.Host" "tools" >/dev/null)
           echo "ARTIFACT=$NAME.zip" >> "$GITHUB_ENV"
           sha256sum "$NAME.zip" > "$NAME.zip.sha256"
           ls -l "$NAME.zip"
@@ -182,6 +182,7 @@ jobs:
           7z x -y "-p$PASS" -o/tmp/verify "$ARTIFACT" >/dev/null
           test -f /tmp/verify/BUILD-INFO.txt
           test -d /tmp/verify/QMCE.Host
+          test -f /tmp/verify/tools/ws-probe.py
           chmod +x /tmp/verify/QMCE.Host/QMCE.Host
           # Same probe, now against the artifact a user would actually unpack.
           /tmp/verify/QMCE.Host/QMCE.Host --port=19000 > /tmp/unzipped.log 2>&1 &

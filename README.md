@@ -11,13 +11,23 @@
 1. `check-contract.py` — op 声明 ↔ OpRouter 实现 ↔ Swift 调用三方对齐，外加扫描 watchOS 上不存在的 API
 2. `QMCE.Sign.Tests` — 22 条真机抓取向量，逐字节校验 C# 签名移植
 3. `QMCE.Kernel.Tests` — 服务端 API 契约与签名注入
-4. `dotnet publish QMCE.Host`
-5. `7z -tzip -mem=AES256` 加密打包
-6. **解密回归**：CI 用正确口令解一次，并断言错误口令必须失败——否则加密只是装饰
+4. `dotnet publish QMCE.Host -r linux-x64 --self-contained`
+5. **启动冒烟**：直接跑 publish 出来的二进制，`/health` + `ws-probe.py` 走完线格式契约
+6. **访问密钥门控**：无密钥 / 错密钥必须 401，对密钥必须通——鉴权静默放行比漏注册更难发现
+7. `7z -tzip -mem=AES256` 加密打包
+8. **解密回归**：用正确口令解一次并断言错误口令失败；再把解出来的二进制**重新跑一遍探针**，
+   证明打包没有破坏可执行位和内容
+
+第 5～6 步不是走形式：正是它抓到了 `QMCE.Host` 漏注册 `OpRouter`，导致 `/ws` 对每个连接抛
+`Unable to resolve service for type 'QMCE.Kernel.OpRouter'` 并返回 500——也就是手表端整条 API
+面在运行时从未通过。服务端 28 个契约测试当时全绿，因为它们各自 `new OpRouter(...)`，
+从不经过组合根。
 
 ## 产物
 
-- `QMCE-watchOS-host-<sha>.zip` — 加密，口令线下分发
+- `QMCE-watchOS-host-<sha>.zip` — 加密，口令线下分发；**自包含**，目标机不需要预装 .NET 或
+  ASP.NET Core 运行时（解包约 99 MB，含运行时）
+- `tools/ws-probe.py` — 也打在包里，对着跑起来的宿主直接验协议
 - `QMCE-watchOS-host-<sha>.zip.sha256` — **不加密**，校验包体完整性
 - `SHA256SUMS.txt` — **不加密**，校验包内每个文件，无需口令
 
@@ -25,6 +35,8 @@
 sha256sum -c QMCE-watchOS-host-<sha>.zip.sha256
 7z x QMCE-watchOS-host-<sha>.zip          # 提示输入口令
 sha256sum -c SHA256SUMS.txt
+./QMCE.Host/QMCE.Host --port=8765 &
+python3 tools/ws-probe.py 8765            # 顺手验一遍契约
 ```
 
 zip 是 WinZip AES-256（AE-1/AE-2）加密：**文件内容**没有口令读不出来。条目**名字**不加密——
