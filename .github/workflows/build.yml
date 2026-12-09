@@ -304,6 +304,10 @@ jobs:
           grep -q 'armv8\|arm64_32\|64_32' /tmp/macho.txt
           otool -l "$APP/QMCEWatch" | awk '/LC_BUILD_VERSION/{f=1} f && /platform/{print; exit}' | grep -q ' 4'
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist" | grep -q rj.qmce.watch
+          # ENABLE_DEBUG_DYLIB leaves the real code in QMCEWatch.debug.dylib with only a launcher
+          # in the main executable; that is a debug layout, not something to ship.
+          test ! -e "$APP/QMCEWatch.debug.dylib"
+          test ! -e "$APP/__preview.dylib"
           du -sh "$APP"
 
       - name: Compile the test target too
