@@ -230,8 +230,8 @@ jobs:
           set -euo pipefail
           gh release create "build-${SOURCE_SHA:0:7}" \
             --repo "$GITHUB_REPOSITORY" \
-            --title "kernel host ${SOURCE_SHA:0:7}" \
-            --notes "Encrypted build of QMCE-watchOS kernel host. See BUILD-INFO.txt inside the zip. Integrity: \`sha256sum -c\` against the .sha256 sidecar. Decryption passphrase is distributed out of band." \
+            --title "QMCE-watchOS build ${SOURCE_SHA:0:7}" \
+            --notes "Encrypted build: C# kernel host (linux-x64, self-contained) + QMCEWatch.app (Release-watchOS) + ws-probe contract tool. See BUILD-INFO.txt inside the zip. Integrity: \`sha256sum -c\` against the .sha256 sidecar. Decryption passphrase is distributed out of band." \
             "$ARTIFACT" "$ARTIFACT.sha256" SHA256SUMS.txt
         env:
           GH_TOKEN: ${{ github.token }}
