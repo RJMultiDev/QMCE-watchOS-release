@@ -129,11 +129,30 @@ jobs:
             curl -sf http://127.0.0.1:18999/health >/dev/null && break
             sleep 1
           done
-          curl -fsS http://127.0.0.1:18999/health | tee /tmp/health.json
-          grep -q '"ok":true' /tmp/health.json
-          python3 source/server/tools/ws-probe.py 18999
-          kill $PID 2>/dev/null || true
-          tail -5 /tmp/host.log || true
+          RC=0
+          curl -fsS http://127.0.0.1:18999/health | tee /tmp/health.json || RC=1
+          grep -q '"ok":true' /tmp/health.json || RC=1
+          python3 source/server/tools/ws-probe.py 18999 || RC=1
+          kill "$PID" 2>/dev/null || true
+          if [ "$RC" -ne 0 ]; then echo "--- host.log ---"; tail -40 /tmp/host.log; fi
+          exit "$RC"
+
+      - name: Check the access-key gate
+        # Silent failure mode worth guarding: if the X-QMCE-Key comparison ever stops rejecting,
+        # every other step here still goes green and the host ships wide open.
+        run: |
+          set -euo pipefail
+          ./dist/host/QMCE.Host --port=18998 --key=ci-probe-key >/tmp/gated.log 2>&1 &
+          PID=$!
+          trap 'kill "$PID" 2>/dev/null || true' EXIT
+          for i in $(seq 1 40); do
+            curl -sf http://127.0.0.1:18998/health >/dev/null && break
+            sleep 1
+          done
+          python3 source/server/tools/ws-probe.py 18998 --expect-reject
+          python3 source/server/tools/ws-probe.py 18998 --key wrong --expect-reject
+          python3 source/server/tools/ws-probe.py 18998 --key ci-probe-key
+          kill "$PID" 2>/dev/null || true
 
       - name: Encrypt into a zip
         env:
@@ -172,8 +191,11 @@ jobs:
             curl -sf http://127.0.0.1:19000/health >/dev/null && break
             sleep 1
           done
-          python3 /tmp/verify/tools/ws-probe.py 19000
-          kill $PID 2>/dev/null || true
+          RC=0
+          python3 /tmp/verify/tools/ws-probe.py 19000 || RC=1
+          kill "$PID" 2>/dev/null || true
+          if [ "$RC" -ne 0 ]; then echo "--- unzipped host.log ---"; tail -40 /tmp/unzipped.log; fi
+          exit "$RC"
           # The sums sidecar must describe exactly what is inside the archive.
           grep -q "BUILD-INFO.txt" SHA256SUMS.txt
           # A wrong passphrase must fail, otherwise the encryption is decorative.
