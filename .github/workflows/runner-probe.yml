@@ -1,0 +1,27 @@
+name: runner-probe
+
+# Throwaway: which macOS runner labels can this account actually allocate? The answer decides
+# whether the watchOS build can live in this public repo at all, and "free for public repos" was
+# already one assumption that turned out wrong (macos-14 died with
+# "The configuration 'macos-14-arm64-us-default' is not supported", 0 steps, in one second).
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-12, macos-13, macos-14, macos-15, macos-latest]
+    runs-on: ${{ matrix.os }}
+    name: probe ${{ matrix.os }}
+    steps:
+      - name: Report
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcodebuild -showsdks 2>/dev/null | grep -i watchos || echo "(no watchOS SDK)"
+          echo "allocated runner: ${{ matrix.os }}"
