@@ -86,14 +86,21 @@ jobs:
         run: dotnet test QMCE.Kernel.Tests --configuration Release -v minimal
 
       - name: Publish host
+        # Self-contained on purpose: framework-dependent output needs Microsoft.AspNetCore.App
+        # on the target, which plain dotnet-sdk installs frequently do not ship (Arch splits it
+        # out), and that is exactly the failure mode worth designing around here.
         working-directory: source/server
-        run: dotnet publish QMCE.Host --configuration Release -o ../../dist/host
+        run: >
+          dotnet publish QMCE.Host --configuration Release -r linux-x64 --self-contained true
+          -p:PublishSingleFile=false -p:IncludeNativeLibrariesForSelfExtract=true
+          -o ../../dist/host
 
       - name: Assemble payload
         run: |
           set -euo pipefail
           mkdir -p payload
           cp -r dist/host payload/QMCE.Host
+          mkdir -p payload/tools && cp source/server/tools/ws-probe.py payload/tools/
           {
             echo "QMCE-watchOS kernel host"
             echo "source repo : $SOURCE_REPO"
@@ -109,6 +116,24 @@ jobs:
           } > payload/BUILD-INFO.txt
           # Sums stay OUTSIDE the zip so integrity is checkable without the passphrase.
           (cd payload && find . -type f -print0 | sort -z | xargs -0 -r sha256sum) > SHA256SUMS.txt
+
+      - name: Smoke-run the packaged host
+        # A published binary has to start on a box without the ASP.NET shared runtime, answer
+        # /health, and serve the documented WS contract. Cheap to prove, embarrassing to ship broken.
+        run: |
+          set -euo pipefail
+          ./dist/host/QMCE.Host --port=18999 > /tmp/host.log 2>&1 &
+          PID=$!
+          trap 'kill $PID 2>/dev/null || true' EXIT
+          for i in $(seq 1 40); do
+            curl -sf http://127.0.0.1:18999/health >/dev/null && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:18999/health | tee /tmp/health.json
+          grep -q '"ok":true' /tmp/health.json
+          python3 source/server/tools/ws-probe.py 18999
+          kill $PID 2>/dev/null || true
+          tail -5 /tmp/host.log || true
 
       - name: Encrypt into a zip
         env:
@@ -138,6 +163,17 @@ jobs:
           7z x -y "-p$PASS" -o/tmp/verify "$ARTIFACT" >/dev/null
           test -f /tmp/verify/BUILD-INFO.txt
           test -d /tmp/verify/QMCE.Host
+          chmod +x /tmp/verify/QMCE.Host/QMCE.Host
+          # Same probe, now against the artifact a user would actually unpack.
+          /tmp/verify/QMCE.Host/QMCE.Host --port=19000 > /tmp/unzipped.log 2>&1 &
+          PID=$!
+          trap 'kill $PID 2>/dev/null || true' EXIT
+          for i in $(seq 1 40); do
+            curl -sf http://127.0.0.1:19000/health >/dev/null && break
+            sleep 1
+          done
+          python3 /tmp/verify/tools/ws-probe.py 19000
+          kill $PID 2>/dev/null || true
           # The sums sidecar must describe exactly what is inside the archive.
           grep -q "BUILD-INFO.txt" SHA256SUMS.txt
           # A wrong passphrase must fail, otherwise the encryption is decorative.
