@@ -226,3 +226,64 @@ jobs:
             "$ARTIFACT" "$ARTIFACT.sha256" SHA256SUMS.txt
         env:
           GH_TOKEN: ${{ github.token }}
+
+  watchos:
+    # Public repos get GitHub-hosted macOS runners for free; the private repo does not, which is
+    # why the Swift side could never be compiled anywhere. The build front is public, so this job
+    # pulls the private source with the same read-only key and finally runs the real compiler.
+    name: watchOS build (macOS runner)
+    runs-on: macos-14
+    env:
+      SOURCE_REPO: "git@github.com:RJMultiDev/QMCE-watchOS.git"
+      SOURCE_REF: ${{ github.event.inputs.ref || 'master' }}
+    steps:
+      - name: Read-only key for the private source
+        env:
+          KEY: ${{ secrets.PRIVATE_REPO_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
+          printf 'Host github.com\n  IdentityFile ~/.ssh/id_ed25519\n  IdentitiesOnly yes\n' > ~/.ssh/config
+
+      - name: Clone private source
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$SOURCE_REF" "$SOURCE_REPO" source
+          cd source && echo "WATCH_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV" && git log --oneline -1
+
+      - name: Contract check before compiling
+        working-directory: source
+        run: python3 watch/scripts/check-contract.py
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i watchos || true
+          xcodegen --version
+
+      - name: Generate project
+        working-directory: source/watch
+        run: xcodegen generate
+
+      - name: Build for watchOS
+        working-directory: source/watch
+        run: |
+          set -euo pipefail
+          xcodebuild -project QMCEWatch.xcodeproj -scheme QMCEWatch -configuration Release \
+            -destination 'generic/platform=watchOS' \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY= build 2>&1 | tee /tmp/xcodebuild.log | tail -60
+          echo "---- 全部错误 ----"
+          grep -E 'error:' /tmp/xcodebuild.log | sort -u | head -80 || echo "(无 error: 行)"
+
+      - name: Upload the built app
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: QMCEWatch-app
+          path: source/watch/build/Release-watchOS/QMCEWatch.app
