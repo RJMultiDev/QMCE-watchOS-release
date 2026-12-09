@@ -121,7 +121,10 @@ jobs:
           # 7-Zip's zip handler has no header/name encryption (that is 7z-only), so -mhe=on
           # here fails with E_INVALIDARG. File *contents* get AES-256; the entry names are
           # only ever QMCE.Host/... and BUILD-INFO.txt, which carry nothing sensitive.
-          7z a -tzip -mem=AES256 -mx=9 "-p$PASS" "$NAME.zip" payload/* >/dev/null
+          # Archive from *inside* payload: `7z a out.zip payload/*` stores the entries as
+          # payload/BUILD-INFO.txt, which broke the extract assertions on the first real run.
+          (cd payload && 7z a -tzip -mem=AES256 -mx=9 "-p$PASS" "../$NAME.zip" \
+            "BUILD-INFO.txt" "QMCE.Host" >/dev/null)
           echo "ARTIFACT=$NAME.zip" >> "$GITHUB_ENV"
           sha256sum "$NAME.zip" > "$NAME.zip.sha256"
           ls -l "$NAME.zip"
@@ -135,6 +138,8 @@ jobs:
           7z x -y "-p$PASS" -o/tmp/verify "$ARTIFACT" >/dev/null
           test -f /tmp/verify/BUILD-INFO.txt
           test -d /tmp/verify/QMCE.Host
+          # The sums sidecar must describe exactly what is inside the archive.
+          grep -q "BUILD-INFO.txt" SHA256SUMS.txt
           # A wrong passphrase must fail, otherwise the encryption is decorative.
           if 7z t -y "-pwrong-password-deliberately" "$ARTIFACT" >/dev/null 2>&1; then
             echo "archive accepted a wrong password" && exit 1
