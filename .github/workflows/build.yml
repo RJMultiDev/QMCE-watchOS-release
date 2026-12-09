@@ -28,6 +28,7 @@ concurrency:
 
 jobs:
   build:
+    needs: watchos
     runs-on: ubuntu-latest
     env:
       SOURCE_REPO: "git@github.com:RJMultiDev/QMCE-watchOS.git"
@@ -95,12 +96,20 @@ jobs:
           -p:PublishSingleFile=false -p:IncludeNativeLibrariesForSelfExtract=true
           -o ../../dist/host
 
+      - name: Fetch the watchOS app built on the macOS runner
+        uses: actions/download-artifact@v4
+        with:
+          name: QMCEWatch-app-tar
+          path: appdl
+
       - name: Assemble payload
         run: |
           set -euo pipefail
           mkdir -p payload
           cp -r dist/host payload/QMCE.Host
           mkdir -p payload/tools && cp source/server/tools/ws-probe.py payload/tools/
+          tar xzf appdl/QMCEWatch-app.tar.gz -C payload/
+          test -d payload/QMCEWatch.app
           {
             echo "QMCE-watchOS kernel host"
             echo "source repo : $SOURCE_REPO"
@@ -110,9 +119,7 @@ jobs:
             echo "runner      : $(uname -sr)"
             echo "dotnet      : $(dotnet --version)"
             echo "encrypt     : zip / AES-256 (WinZip AE-1/AE-2, 7z -tzip -mem=AES256)"
-            echo
-            echo "The watchOS app is source-only here: no macOS runner is available,"
-            echo "so no .app bundle is produced by this pipeline."
+            echo "watchos     : QMCEWatch.app (Release-watchOS, built on macos-15)"
           } > payload/BUILD-INFO.txt
           # Sums stay OUTSIDE the zip so integrity is checkable without the passphrase.
           (cd payload && find . -type f -print0 | sort -z | xargs -0 -r sha256sum) > SHA256SUMS.txt
@@ -168,7 +175,7 @@ jobs:
           # Archive from *inside* payload: `7z a out.zip payload/*` stores the entries as
           # payload/BUILD-INFO.txt, which broke the extract assertions on the first real run.
           (cd payload && 7z a -tzip -mem=AES256 -mx=9 "-p$PASS" "../$NAME.zip" \
-            "BUILD-INFO.txt" "QMCE.Host" "tools" >/dev/null)
+            "BUILD-INFO.txt" "QMCE.Host" "QMCEWatch.app" "tools" >/dev/null)
           echo "ARTIFACT=$NAME.zip" >> "$GITHUB_ENV"
           sha256sum "$NAME.zip" > "$NAME.zip.sha256"
           ls -l "$NAME.zip"
@@ -183,6 +190,8 @@ jobs:
           test -f /tmp/verify/BUILD-INFO.txt
           test -d /tmp/verify/QMCE.Host
           test -f /tmp/verify/tools/ws-probe.py
+          test -f /tmp/verify/QMCEWatch.app/QMCEWatch
+          test -f /tmp/verify/QMCEWatch.app/Info.plist
           chmod +x /tmp/verify/QMCE.Host/QMCE.Host
           # Same probe, now against the artifact a user would actually unpack.
           /tmp/verify/QMCE.Host/QMCE.Host --port=19000 > /tmp/unzipped.log 2>&1 &
@@ -286,9 +295,36 @@ jobs:
           echo "---- 全部错误 ----"
           grep -E 'error:' /tmp/xcodebuild.log | sort -u | head -80 || echo "(无 error: 行)"
 
+      - name: Prove the binary is a watchOS device build
+        run: |
+          set -euo pipefail
+          APP=source/watch/dd/Build/Products/Release-watchOS/QMCEWatch.app
+          file "$APP/QMCEWatch" | tee /tmp/macho.txt
+          # arm64_32 is the Apple Watch ILP32 slice; platform 4 in LC_BUILD_VERSION is watchOS.
+          grep -q 'armv8\|arm64_32\|64_32' /tmp/macho.txt
+          otool -l "$APP/QMCEWatch" | awk '/LC_BUILD_VERSION/{f=1} f && /platform/{print; exit}' | grep -q ' 4'
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist" | grep -q rj.qmce.watch
+          du -sh "$APP"
+
+      - name: Compile the test target too
+        # ContractTests decode real C# fixtures; compiling them catches Swift-side drift without
+        # needing a booted simulator (and a simulator would not prove anything about the device).
+        working-directory: source/watch
+        run: >
+          xcodebuild build-for-testing -project QMCEWatch.xcodeproj -scheme QMCEWatch
+          -destination 'generic/platform=watchOS Simulator' -derivedDataPath ./dd
+          CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY= 2>&1 | tail -25
+
       - name: Upload the built app
         if: success()
-        uses: actions/upload-artifact@v4
+        run: |
+          set -euo pipefail
+          # Tar the bundle so the .app directory survives the artifact round-trip: upload-artifact
+          # with a directory path stores its *contents* at the archive root.
+          cd source/watch/dd/Build/Products/Release-watchOS && tar czf "$GITHUB_WORKSPACE/QMCEWatch-app.tar.gz" QMCEWatch.app
+      - uses: actions/upload-artifact@v4
+        if: success()
         with:
-          name: QMCEWatch-app
-          path: source/watch/dd/Build/Products/Release-watchOS/QMCEWatch.app
+          name: QMCEWatch-app-tar
+          path: QMCEWatch-app.tar.gz
+          if-no-files-found: error
