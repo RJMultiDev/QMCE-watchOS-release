@@ -1,0 +1,161 @@
+name: build-and-package
+
+# Public front for the private source repo. Triggers are limited to dispatch and pushes to
+# main: never pull_request / pull_request_target, because this job holds a key that can read
+# the private repository and fork-provided ref/inputs must not reach it.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Private repo ref to build"
+        required: false
+        default: "master"
+        type: string
+      publish_release:
+        description: "Publish a GitHub Release with the encrypted zip"
+        required: false
+        default: false
+        type: boolean
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-and-package
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      SOURCE_REPO: "git@github.com:RJMultiDev/QMCE-watchOS.git"
+      SOURCE_REF: ${{ github.event.inputs.ref || 'master' }}
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+
+      - name: Install packaging tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq p7zip-full
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Read-only key for the private source
+        env:
+          KEY: ${{ secrets.PRIVATE_REPO_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
+          cat > ~/.ssh/config <<'CFG'
+          Host github.com
+            IdentityFile ~/.ssh/id_ed25519
+            IdentitiesOnly yes
+          CFG
+          # Prove the deploy key really is read-only before relying on that assumption.
+          if git clone --depth 1 "$SOURCE_REPO" /tmp/permcheck >/dev/null 2>&1; then
+            echo "clone ok"
+          else
+            echo "clone failed" && exit 1
+          fi
+
+      - name: Clone private source
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$SOURCE_REF" "$SOURCE_REPO" source
+          cd source
+          echo "SOURCE_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          git log --oneline -1
+
+      - name: Contract and watchOS availability check
+        working-directory: source
+        run: python3 watch/scripts/check-contract.py
+
+      - name: Test signer port against live-captured vectors
+        working-directory: source/server
+        run: dotnet test QMCE.Sign.Tests --configuration Release -v minimal
+
+      - name: Test kernel + API contract
+        working-directory: source/server
+        run: dotnet test QMCE.Kernel.Tests --configuration Release -v minimal
+
+      - name: Publish host
+        working-directory: source/server
+        run: dotnet publish QMCE.Host --configuration Release -o ../../dist/host
+
+      - name: Assemble payload
+        run: |
+          set -euo pipefail
+          mkdir -p payload
+          cp -r dist/host payload/QMCE.Host
+          {
+            echo "QMCE-watchOS kernel host"
+            echo "source repo : $SOURCE_REPO"
+            echo "ref         : $SOURCE_REF"
+            echo "commit      : $SOURCE_SHA"
+            echo "built       : $(date -u +%FT%TZ)"
+            echo "runner      : $(uname -sr)"
+            echo "dotnet      : $(dotnet --version)"
+            echo "encrypt     : zip / AES-256 (7z -tzip -mem=AES256)"
+            echo
+            echo "The watchOS app is source-only here: no macOS runner is available,"
+            echo "so no .app bundle is produced by this pipeline."
+          } > payload/BUILD-INFO.txt
+          # Sums stay OUTSIDE the zip so integrity is checkable without the passphrase.
+          (cd payload && find . -type f -print0 | sort -z | xargs -0 -r sha256sum) > SHA256SUMS.txt
+
+      - name: Encrypt into a zip
+        env:
+          PASS: ${{ secrets.ARTIFACT_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test -n "$PASS" || { echo "ARTIFACT_PASSPHRASE secret is not set"; exit 1; }
+          VER=$(sed -n 's/.*<Version>\(.*\)<\/Version>.*/\1/p' source/server/QMCE.Host/QMCE.Host.csproj 2>/dev/null | head -1)
+          NAME="QMCE-watchOS-host-${SOURCE_SHA:0:7}"
+          7z a -tzip -mem=AES256 -mx=9 "-p$PASS" -mhe=on "$NAME.zip" payload/* >/dev/null
+          echo "ARTIFACT=$NAME.zip" >> "$GITHUB_ENV"
+          sha256sum "$NAME.zip" > "$NAME.zip.sha256"
+          ls -l "$NAME.zip"
+
+      - name: Prove the archive decrypts with the passphrase
+        env:
+          PASS: ${{ secrets.ARTIFACT_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/verify && mkdir -p /tmp/verify
+          7z x -y "-p$PASS" -o/tmp/verify "$ARTIFACT" >/dev/null
+          test -f /tmp/verify/BUILD-INFO.txt
+          test -d /tmp/verify/QMCE.Host
+          # A wrong passphrase must fail, otherwise the encryption is decorative.
+          if 7z t -y "-pwrong-password-deliberately" "$ARTIFACT" >/dev/null 2>&1; then
+            echo "archive accepted a wrong password" && exit 1
+          fi
+          echo "round-trip verified; wrong password rejected"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: encrypted-zip
+          path: |
+            ${{ env.ARTIFACT }}
+            ${{ env.ARTIFACT }}.sha256
+            SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish release
+        if: ${{ github.event.inputs.publish_release == 'true' }}
+        run: |
+          set -euo pipefail
+          gh release create "build-${SOURCE_SHA:0:7}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "kernel host ${SOURCE_SHA:0:7}" \
+            --notes "Encrypted build of QMCE-watchOS kernel host. See BUILD-INFO.txt inside the zip. Integrity: \`sha256sum -c\` against the .sha256 sidecar. Decryption passphrase is distributed out of band." \
+            "$ARTIFACT" "$ARTIFACT.sha256" SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}

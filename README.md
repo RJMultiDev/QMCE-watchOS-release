@@ -1,0 +1,48 @@
+# QMCE-watchOS — build front
+
+公开仓库，**只负责构建与分发**。源码在私有仓 [`RJMultiDev/QMCE-watchOS`](https://github.com/RJMultiDev/QMCE-watchOS)，
+本仓不含任何源码副本。
+
+## 它做什么
+
+`build-and-package` 作业用一把**只读 deploy key** 拉私有仓，跑完源码仓自己的验证链，
+再把发布产物压成 **AES-256 加密 zip**：
+
+1. `check-contract.py` — op 声明 ↔ OpRouter 实现 ↔ Swift 调用三方对齐，外加扫描 watchOS 上不存在的 API
+2. `QMCE.Sign.Tests` — 22 条真机抓取向量，逐字节校验 C# 签名移植
+3. `QMCE.Kernel.Tests` — 服务端 API 契约与签名注入
+4. `dotnet publish QMCE.Host`
+5. `7z -tzip -mem=AES256` 加密打包
+6. **解密回归**：CI 用正确口令解一次，并断言错误口令必须失败——否则加密只是装饰
+
+## 产物
+
+- `QMCE-watchOS-host-<sha>.zip` — 加密，口令线下分发
+- `QMCE-watchOS-host-<sha>.zip.sha256` — **不加密**，校验包体完整性
+- `SHA256SUMS.txt` — **不加密**，校验包内每个文件，无需口令
+
+```bash
+sha256sum -c QMCE-watchOS-host-<sha>.zip.sha256
+7z x QMCE-watchOS-host-<sha>.zip          # 提示输入口令
+sha256sum -c SHA256SUMS.txt
+```
+
+zip 用 `-mhe=on` 连文件名一起加密：没有口令，连里面有哪些文件都看不到。
+
+## 边界
+
+- **watchOS 应用不在此产出**。Apple watchOS 编译需要 macOS runner，本账号私有仓拿不到 macOS
+  托管额度（作业在分配 runner 前即被取消）。手表侧仍是源码交付，需要在装有 Xcode 的机器上
+  `xcodegen generate && xcodebuild` 构建。
+- 产物是可执行的 QQ 协议客户端内核宿主，含 Lagrange.Core 依赖。自用可以，**别拿去公开分发**。
+
+## 权限设计
+
+| 项 | 取值 | 原因 |
+|---|---|---|
+| deploy key | 私有仓 `read_only: true` | 明文私钥存在公开仓的 secret 里，绝不能对源码仓有写权限 |
+| 触发方式 | 仅 `workflow_dispatch` 与 `push: main` | 不用 `pull_request_target`，避免 fork 侧把 secret 当出口 |
+| `permissions` | `contents: write`（仅本公开仓） | 只够发 Release，碰不到私有仓 |
+
+⚠️ 私有仓的测试夹具含历史抓取的真实 QQ 号与会话 token。它们不会进产物（产物只有 publish
+输出），但源码仓转公开前需要先脱敏。
