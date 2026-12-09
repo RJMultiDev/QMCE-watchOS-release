@@ -12,10 +12,11 @@
 2. `QMCE.Sign.Tests` — 22 条真机抓取向量，逐字节校验 C# 签名移植
 3. `QMCE.Kernel.Tests` — 服务端 API 契约与签名注入
 4. `dotnet publish QMCE.Host -r linux-x64 --self-contained`
-5. **启动冒烟**：直接跑 publish 出来的二进制，`/health` + `ws-probe.py` 走完线格式契约
-6. **访问密钥门控**：无密钥 / 错密钥必须 401，对密钥必须通——鉴权静默放行比漏注册更难发现
-7. `7z -tzip -mem=AES256` 加密打包
-8. **解密回归**：用正确口令解一次并断言错误口令失败；再把解出来的二进制**重新跑一遍探针**，
+5. `xcodegen` + `xcodebuild` 编 watchOS 真机 slice + `build-for-testing` 编契约测试（`watchos` 作业）
+6. **启动冒烟**：直接跑 publish 出来的二进制，`/health` + `ws-probe.py` 走完线格式契约
+7. **访问密钥门控**：无密钥 / 错密钥必须 401，对密钥必须通——鉴权静默放行比漏注册更难发现
+8. `7z -tzip -mem=AES256` 加密打包（含 host + `.app` + 探针）
+9. **解密回归**：用正确口令解一次并断言错误口令失败；再把解出来的二进制**重新跑一遍探针**，
    证明打包没有破坏可执行位和内容
 
 第 5～6 步不是走形式：正是它抓到了 `QMCE.Host` 漏注册 `OpRouter`，导致 `/ws` 对每个连接抛
@@ -46,9 +47,12 @@ zip 是 WinZip AES-256（AE-1/AE-2）加密：**文件内容**没有口令读不
 
 ## 边界
 
-- **watchOS 应用不在此产出**。Apple watchOS 编译需要 macOS runner，本账号私有仓拿不到 macOS
-  托管额度（作业在分配 runner 前即被取消）。手表侧仍是源码交付，需要在装有 Xcode 的机器上
-  `xcodegen generate && xcodebuild` 构建。
+- **watchOS 应用已产出**（此前此处写的"本账号拿不到 macOS runner"是错的）：公开仓的 standard
+  GitHub-hosted runner 含 macOS 是免费的，不可分配的只是 `macos-14` 这个 image，`macos-15` 可用。
+  `watchos` 作业编出 `QMCEWatch.app`（`Release-watchOS`），Mach-O 层核验含 `arm64_32` 切片、
+  `LC_BUILD_VERSION platform 4`（watchOS）、Bundle ID `rj.qmce.watch`，并作为 `QMCEWatch.app/`
+  一并打进加密 zip。代价是 `build` 现在 `needs: watchos`：macOS 队列有容量抖动，排队失败会连宿主
+  发布一起挡住（宁可产物一致，也不要"有时含 app 有时不含"）。
 - 产物是可执行的 QQ 协议客户端内核宿主，含 Lagrange.Core 依赖。自用可以，**别拿去公开分发**。
 
 ## 权限设计
