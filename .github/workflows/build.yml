@@ -102,7 +102,7 @@ jobs:
             echo "built       : $(date -u +%FT%TZ)"
             echo "runner      : $(uname -sr)"
             echo "dotnet      : $(dotnet --version)"
-            echo "encrypt     : zip / AES-256 (7z -tzip -mem=AES256)"
+            echo "encrypt     : zip / AES-256 (WinZip AE-1/AE-2, 7z -tzip -mem=AES256)"
             echo
             echo "The watchOS app is source-only here: no macOS runner is available,"
             echo "so no .app bundle is produced by this pipeline."
@@ -118,7 +118,10 @@ jobs:
           test -n "$PASS" || { echo "ARTIFACT_PASSPHRASE secret is not set"; exit 1; }
           VER=$(sed -n 's/.*<Version>\(.*\)<\/Version>.*/\1/p' source/server/QMCE.Host/QMCE.Host.csproj 2>/dev/null | head -1)
           NAME="QMCE-watchOS-host-${SOURCE_SHA:0:7}"
-          7z a -tzip -mem=AES256 -mx=9 "-p$PASS" -mhe=on "$NAME.zip" payload/* >/dev/null
+          # 7-Zip's zip handler has no header/name encryption (that is 7z-only), so -mhe=on
+          # here fails with E_INVALIDARG. File *contents* get AES-256; the entry names are
+          # only ever QMCE.Host/... and BUILD-INFO.txt, which carry nothing sensitive.
+          7z a -tzip -mem=AES256 -mx=9 "-p$PASS" "$NAME.zip" payload/* >/dev/null
           echo "ARTIFACT=$NAME.zip" >> "$GITHUB_ENV"
           sha256sum "$NAME.zip" > "$NAME.zip.sha256"
           ls -l "$NAME.zip"

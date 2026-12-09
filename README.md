@@ -27,7 +27,10 @@ sha256sum -c QMCE-watchOS-host-<sha>.zip.sha256
 sha256sum -c SHA256SUMS.txt
 ```
 
-zip 用 `-mhe=on` 连文件名一起加密：没有口令，连里面有哪些文件都看不到。
+zip 是 WinZip AES-256（AE-1/AE-2）加密：**文件内容**没有口令读不出来。条目**名字**不加密——
+7-Zip 的 zip 处理器根本不支持头部加密（`-mhe` 只对 `.7z` 容器有效），而这里的名字只有
+`QMCE.Host/...` 和 `BUILD-INFO.txt`，本身不含敏感信息。要连文件名一起藏，就得换成 `.7z`，
+那就不再是 zip 了。
 
 ## 边界
 
