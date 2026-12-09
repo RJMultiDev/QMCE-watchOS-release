@@ -232,7 +232,11 @@ jobs:
     # why the Swift side could never be compiled anywhere. The build front is public, so this job
     # pulls the private source with the same read-only key and finally runs the real compiler.
     name: watchOS build (macOS runner)
-    runs-on: macos-14
+    # macos-14 does not allocate here at all: the job dies in ~1s with 0 steps and the annotation
+    # "The configuration 'macos-14-arm64-us-default' is not supported". macos-15 and macos-latest
+    # both ran fine (verified by a throwaway label probe), so this is an image-availability issue,
+    # not the macOS-minutes quota that blocks the *private* repo.
+    runs-on: macos-15
     env:
       SOURCE_REPO: "git@github.com:RJMultiDev/QMCE-watchOS.git"
       SOURCE_REF: ${{ github.event.inputs.ref || 'master' }}
@@ -276,8 +280,9 @@ jobs:
         run: |
           set -euo pipefail
           xcodebuild -project QMCEWatch.xcodeproj -scheme QMCEWatch -configuration Release \
-            -destination 'generic/platform=watchOS' \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY= build 2>&1 | tee /tmp/xcodebuild.log | tail -60
+            -destination 'generic/platform=watchOS' -derivedDataPath ./dd \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY= build 2>&1 \
+            | tee /tmp/xcodebuild.log | tail -80
           echo "---- 全部错误 ----"
           grep -E 'error:' /tmp/xcodebuild.log | sort -u | head -80 || echo "(无 error: 行)"
 
@@ -286,4 +291,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: QMCEWatch-app
-          path: source/watch/build/Release-watchOS/QMCEWatch.app
+          path: source/watch/dd/Build/Products/Release-watchOS/QMCEWatch.app
