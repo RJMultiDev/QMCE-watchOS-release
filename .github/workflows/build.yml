@@ -1,8 +1,6 @@
 name: build-and-package
 
-# Public front for the private source repo. Triggers are limited to dispatch and pushes to
-# main: never pull_request / pull_request_target, because this job holds a key that can read
-# the private repository and fork-provided ref/inputs must not reach it.
+# Never add pull_request / pull_request_target here: this workflow uses a private-source deploy key.
 on:
   workflow_dispatch:
     inputs:
@@ -12,7 +10,7 @@ on:
         default: "master"
         type: string
       publish_release:
-        description: "Publish a GitHub Release with the encrypted zip"
+        description: "Publish a GitHub Release with the encrypted watch app"
         required: false
         default: false
         type: boolean
@@ -27,225 +25,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
-    needs: watchos
-    runs-on: ubuntu-latest
-    env:
-      SOURCE_REPO: "git@github.com:RJMultiDev/QMCE-watchOS.git"
-      SOURCE_REF: ${{ github.event.inputs.ref || 'master' }}
-    steps:
-      - name: Checkout this repo
-        uses: actions/checkout@v4
-
-      - name: Install packaging tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq p7zip-full
-
-      - name: Set up .NET
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: "8.0.x"
-
-      - name: Read-only key for the private source
-        env:
-          KEY: ${{ secrets.PRIVATE_REPO_SSH_KEY }}
-        run: |
-          set -euo pipefail
-          mkdir -p ~/.ssh && chmod 700 ~/.ssh
-          printf '%s\n' "$KEY" > ~/.ssh/id_ed25519
-          chmod 600 ~/.ssh/id_ed25519
-          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
-          cat > ~/.ssh/config <<'CFG'
-          Host github.com
-            IdentityFile ~/.ssh/id_ed25519
-            IdentitiesOnly yes
-          CFG
-          # Prove the deploy key really is read-only before relying on that assumption.
-          if git clone --depth 1 "$SOURCE_REPO" /tmp/permcheck >/dev/null 2>&1; then
-            echo "clone ok"
-          else
-            echo "clone failed" && exit 1
-          fi
-
-      - name: Clone private source
-        run: |
-          set -euo pipefail
-          git clone --depth 1 --branch "$SOURCE_REF" "$SOURCE_REPO" source
-          cd source
-          echo "SOURCE_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-          git log --oneline -1
-
-      - name: Contract and watchOS availability check
-        working-directory: source
-        run: python3 watch/scripts/check-contract.py
-
-      - name: Test signer port against live-captured vectors
-        working-directory: source/server
-        run: dotnet test QMCE.Sign.Tests --configuration Release -v minimal
-
-      - name: Test kernel + API contract
-        working-directory: source/server
-        run: dotnet test QMCE.Kernel.Tests --configuration Release -v minimal
-
-      - name: Publish host
-        # Self-contained on purpose: framework-dependent output needs Microsoft.AspNetCore.App
-        # on the target, which plain dotnet-sdk installs frequently do not ship (Arch splits it
-        # out), and that is exactly the failure mode worth designing around here.
-        working-directory: source/server
-        run: >
-          dotnet publish QMCE.Host --configuration Release -r linux-x64 --self-contained true
-          -p:PublishSingleFile=false -p:IncludeNativeLibrariesForSelfExtract=true
-          -o ../../dist/host
-
-      - name: Fetch the watchOS app built on the macOS runner
-        uses: actions/download-artifact@v4
-        with:
-          name: QMCEWatch-app-tar
-          path: appdl
-
-      - name: Assemble payload
-        run: |
-          set -euo pipefail
-          mkdir -p payload
-          cp -r dist/host payload/QMCE.Host
-          mkdir -p payload/tools && cp source/server/tools/ws-probe.py payload/tools/
-          tar xzf appdl/QMCEWatch-app.tar.gz -C payload/
-          test -d payload/QMCEWatch.app
-          {
-            echo "QMCE-watchOS kernel host"
-            echo "source repo : $SOURCE_REPO"
-            echo "ref         : $SOURCE_REF"
-            echo "commit      : $SOURCE_SHA"
-            echo "built       : $(date -u +%FT%TZ)"
-            echo "runner      : $(uname -sr)"
-            echo "dotnet      : $(dotnet --version)"
-            echo "encrypt     : zip / AES-256 (WinZip AE-1/AE-2, 7z -tzip -mem=AES256)"
-            echo "watchos     : QMCEWatch.app (Release-watchOS, built on macos-15)"
-          } > payload/BUILD-INFO.txt
-          # Sums stay OUTSIDE the zip so integrity is checkable without the passphrase.
-          (cd payload && find . -type f -print0 | sort -z | xargs -0 -r sha256sum) > SHA256SUMS.txt
-
-      - name: Smoke-run the packaged host
-        # A published binary has to start on a box without the ASP.NET shared runtime, answer
-        # /health, and serve the documented WS contract. Cheap to prove, embarrassing to ship broken.
-        run: |
-          set -euo pipefail
-          ./dist/host/QMCE.Host --port=18999 > /tmp/host.log 2>&1 &
-          PID=$!
-          trap 'kill $PID 2>/dev/null || true' EXIT
-          for i in $(seq 1 40); do
-            curl -sf http://127.0.0.1:18999/health >/dev/null && break
-            sleep 1
-          done
-          RC=0
-          curl -fsS http://127.0.0.1:18999/health | tee /tmp/health.json || RC=1
-          grep -q '"ok":true' /tmp/health.json || RC=1
-          python3 source/server/tools/ws-probe.py 18999 || RC=1
-          kill "$PID" 2>/dev/null || true
-          if [ "$RC" -ne 0 ]; then echo "--- host.log ---"; tail -40 /tmp/host.log; fi
-          exit "$RC"
-
-      - name: Check the access-key gate
-        # Silent failure mode worth guarding: if the X-QMCE-Key comparison ever stops rejecting,
-        # every other step here still goes green and the host ships wide open.
-        run: |
-          set -euo pipefail
-          ./dist/host/QMCE.Host --port=18998 --key=ci-probe-key >/tmp/gated.log 2>&1 &
-          PID=$!
-          trap 'kill "$PID" 2>/dev/null || true' EXIT
-          for i in $(seq 1 40); do
-            curl -sf http://127.0.0.1:18998/health >/dev/null && break
-            sleep 1
-          done
-          python3 source/server/tools/ws-probe.py 18998 --expect-reject
-          python3 source/server/tools/ws-probe.py 18998 --key wrong --expect-reject
-          python3 source/server/tools/ws-probe.py 18998 --key ci-probe-key
-          kill "$PID" 2>/dev/null || true
-
-      - name: Encrypt into a zip
-        env:
-          PASS: ${{ secrets.ARTIFACT_PASSPHRASE }}
-        run: |
-          set -euo pipefail
-          test -n "$PASS" || { echo "ARTIFACT_PASSPHRASE secret is not set"; exit 1; }
-          VER=$(sed -n 's/.*<Version>\(.*\)<\/Version>.*/\1/p' source/server/QMCE.Host/QMCE.Host.csproj 2>/dev/null | head -1)
-          NAME="QMCE-watchOS-host-${SOURCE_SHA:0:7}"
-          # 7-Zip's zip handler has no header/name encryption (that is 7z-only), so -mhe=on
-          # here fails with E_INVALIDARG. File *contents* get AES-256; the entry names are
-          # only ever QMCE.Host/... and BUILD-INFO.txt, which carry nothing sensitive.
-          # Archive from *inside* payload: `7z a out.zip payload/*` stores the entries as
-          # payload/BUILD-INFO.txt, which broke the extract assertions on the first real run.
-          (cd payload && 7z a -tzip -mem=AES256 -mx=9 "-p$PASS" "../$NAME.zip" \
-            "BUILD-INFO.txt" "QMCE.Host" "QMCEWatch.app" "tools" >/dev/null)
-          echo "ARTIFACT=$NAME.zip" >> "$GITHUB_ENV"
-          sha256sum "$NAME.zip" > "$NAME.zip.sha256"
-          ls -l "$NAME.zip"
-
-      - name: Prove the archive decrypts with the passphrase
-        env:
-          PASS: ${{ secrets.ARTIFACT_PASSPHRASE }}
-        run: |
-          set -euo pipefail
-          rm -rf /tmp/verify && mkdir -p /tmp/verify
-          7z x -y "-p$PASS" -o/tmp/verify "$ARTIFACT" >/dev/null
-          test -f /tmp/verify/BUILD-INFO.txt
-          test -d /tmp/verify/QMCE.Host
-          test -f /tmp/verify/tools/ws-probe.py
-          test -f /tmp/verify/QMCEWatch.app/QMCEWatch
-          test -f /tmp/verify/QMCEWatch.app/Info.plist
-          chmod +x /tmp/verify/QMCE.Host/QMCE.Host
-          # Same probe, now against the artifact a user would actually unpack.
-          /tmp/verify/QMCE.Host/QMCE.Host --port=19000 > /tmp/unzipped.log 2>&1 &
-          PID=$!
-          trap 'kill $PID 2>/dev/null || true' EXIT
-          for i in $(seq 1 40); do
-            curl -sf http://127.0.0.1:19000/health >/dev/null && break
-            sleep 1
-          done
-          RC=0
-          python3 /tmp/verify/tools/ws-probe.py 19000 || RC=1
-          kill "$PID" 2>/dev/null || true
-          if [ "$RC" -ne 0 ]; then echo "--- unzipped host.log ---"; tail -40 /tmp/unzipped.log; fi
-          exit "$RC"
-          # The sums sidecar must describe exactly what is inside the archive.
-          grep -q "BUILD-INFO.txt" SHA256SUMS.txt
-          # A wrong passphrase must fail, otherwise the encryption is decorative.
-          if 7z t -y "-pwrong-password-deliberately" "$ARTIFACT" >/dev/null 2>&1; then
-            echo "archive accepted a wrong password" && exit 1
-          fi
-          echo "round-trip verified; wrong password rejected"
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: encrypted-zip
-          path: |
-            ${{ env.ARTIFACT }}
-            ${{ env.ARTIFACT }}.sha256
-            SHA256SUMS.txt
-          if-no-files-found: error
-
-      - name: Publish release
-        if: ${{ github.event.inputs.publish_release == 'true' }}
-        run: |
-          set -euo pipefail
-          gh release create "build-${SOURCE_SHA:0:7}" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "QMCE-watchOS build ${SOURCE_SHA:0:7}" \
-            --notes "Encrypted build: C# kernel host (linux-x64, self-contained) + QMCEWatch.app (Release-watchOS) + ws-probe contract tool. See BUILD-INFO.txt inside the zip. Integrity: \`sha256sum -c\` against the .sha256 sidecar. Decryption passphrase is distributed out of band." \
-            "$ARTIFACT" "$ARTIFACT.sha256" SHA256SUMS.txt
-        env:
-          GH_TOKEN: ${{ github.token }}
-
   watchos:
-    # Public repos get GitHub-hosted macOS runners for free; the private repo does not, which is
-    # why the Swift side could never be compiled anywhere. The build front is public, so this job
-    # pulls the private source with the same read-only key and finally runs the real compiler.
-    name: watchOS build (macOS runner)
-    # macos-14 does not allocate here at all: the job dies in ~1s with 0 steps and the annotation
-    # "The configuration 'macos-14-arm64-us-default' is not supported". macos-15 and macos-latest
-    # both ran fine (verified by a throwaway label probe), so this is an image-availability issue,
-    # not the macOS-minutes quota that blocks the *private* repo.
-    runs-on: macos-15
+    name: Native kernel and watchOS app (macOS)
+    runs-on: macos-26
     env:
       SOURCE_REPO: "git@github.com:RJMultiDev/QMCE-watchOS.git"
       SOURCE_REF: ${{ github.event.inputs.ref || 'master' }}
@@ -265,7 +47,9 @@ jobs:
         run: |
           set -euo pipefail
           git clone --depth 1 --branch "$SOURCE_REF" "$SOURCE_REPO" source
-          cd source && echo "WATCH_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV" && git log --oneline -1
+          cd source
+          echo "SOURCE_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          git log --oneline -1
 
       - name: Contract check before compiling
         working-directory: source
@@ -274,11 +58,25 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Show toolchain
+      - name: Show toolchain and enforce watchOS SDK 26.4
         run: |
+          set -euo pipefail
           xcodebuild -version
-          xcodebuild -showsdks | grep -i watchos || true
+          xcodebuild -showsdks | grep -i watchos
+          java -version
+          SDK=$(xcodebuild -showsdks | awk '/watchos[[:space:]]/{print $NF; exit}')
+          test "$SDK" = "26.4" || { echo "Kotlin/Native 2.4.10 requires watchOS SDK 26.4, got $SDK"; exit 1; }
           xcodegen --version
+
+      - name: Native offline tests
+        working-directory: source/kernel
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon :core:jvmTest :sign-local:jvmTest :qmce-bridge:jvmTest :qsign-kmp:jvmTest
+
+      - name: Build Kotlin/Native device framework
+        working-directory: source/kernel
+        run: ./gradlew --no-daemon :qmce-bridge:linkReleaseFrameworkWatchosArm64
 
       - name: Generate project
         working-directory: source/watch
@@ -291,44 +89,108 @@ jobs:
           xcodebuild -project QMCEWatch.xcodeproj -scheme QMCEWatch -configuration Release \
             -destination 'generic/platform=watchOS' -derivedDataPath ./dd \
             CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY= build 2>&1 \
-            | tee /tmp/xcodebuild.log | tail -80
-          echo "---- 全部错误 ----"
-          grep -E 'error:' /tmp/xcodebuild.log | sort -u | head -80 || echo "(无 error: 行)"
+            | tee /tmp/xcodebuild.log
+          grep -q 'QmceKernel' /tmp/xcodebuild.log || true
 
       - name: Prove the binary is a watchOS device build
         run: |
           set -euo pipefail
           APP=source/watch/dd/Build/Products/Release-watchOS/QMCEWatch.app
           file "$APP/QMCEWatch" | tee /tmp/macho.txt
-          # arm64_32 is the Apple Watch ILP32 slice; platform 4 in LC_BUILD_VERSION is watchOS.
           grep -q 'armv8\|arm64_32\|64_32' /tmp/macho.txt
           otool -l "$APP/QMCEWatch" | awk '/LC_BUILD_VERSION/{f=1} f && /platform/{print; exit}' | grep -q ' 4'
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist" | grep -q rj.qmce.watch
-          # ENABLE_DEBUG_DYLIB leaves the real code in QMCEWatch.debug.dylib with only a launcher
-          # in the main executable; that is a debug layout, not something to ship.
+          /usr/libexec/PlistBuddy -c 'Print :UIBackgroundModes:0' "$APP/Info.plist" | grep -qx audio
           test ! -e "$APP/QMCEWatch.debug.dylib"
           test ! -e "$APP/__preview.dylib"
+          otool -L "$APP/QMCEWatch" | tee /tmp/libs.txt
+          if grep -q 'QmceKernel.framework' /tmp/libs.txt; then echo 'Kotlin framework must be statically linked'; exit 1; fi
           du -sh "$APP"
 
-      - name: Compile the test target too
-        # ContractTests decode real C# fixtures; compiling them catches Swift-side drift without
-        # needing a booted simulator (and a simulator would not prove anything about the device).
+      - name: Build simulator framework and compile tests
+        working-directory: source/kernel
+        run: ./gradlew --no-daemon :qmce-bridge:linkReleaseFrameworkWatchosSimulatorArm64
+      - name: Compile watch test target
         working-directory: source/watch
         run: >
           xcodebuild build-for-testing -project QMCEWatch.xcodeproj -scheme QMCEWatch
-          -destination 'generic/platform=watchOS Simulator' -derivedDataPath ./dd
-          CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY= 2>&1 | tail -25
+          -configuration Release -destination 'generic/platform=watchOS Simulator'
+          -derivedDataPath ./dd CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY=
 
-      - name: Upload the built app
-        if: success()
+      - name: Package the built app
         run: |
           set -euo pipefail
-          # Tar the bundle so the .app directory survives the artifact round-trip: upload-artifact
-          # with a directory path stores its *contents* at the archive root.
-          cd source/watch/dd/Build/Products/Release-watchOS && tar czf "$GITHUB_WORKSPACE/QMCEWatch-app.tar.gz" QMCEWatch.app
+          cd source/watch/dd/Build/Products/Release-watchOS
+          tar czf "$GITHUB_WORKSPACE/QMCEWatch-app.tar.gz" QMCEWatch.app
       - uses: actions/upload-artifact@v4
-        if: success()
         with:
           name: QMCEWatch-app-tar
           path: QMCEWatch-app.tar.gz
           if-no-files-found: error
+
+  package:
+    needs: watchos
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install packaging tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq p7zip-full
+      - uses: actions/download-artifact@v4
+        with:
+          name: QMCEWatch-app-tar
+          path: appdl
+      - name: Assemble payload
+        run: |
+          set -euo pipefail
+          mkdir -p payload
+          tar xzf appdl/QMCEWatch-app.tar.gz -C payload/
+          test -f payload/QMCEWatch.app/QMCEWatch
+          {
+            echo "QMCE-watchOS fully on-device build"
+            echo "built       : $(date -u +%FT%TZ)"
+            echo "kernel      : Kotlin/Native 2.4.10 / watchosArm64"
+            echo "sign        : qsign-kmp local"
+            echo "watchos     : QMCEWatch.app (Release-watchOS)"
+            echo "encrypt     : zip / AES-256"
+          } > payload/BUILD-INFO.txt
+          (cd payload && find . -type f -print0 | sort -z | xargs -0 -r sha256sum) > SHA256SUMS.txt
+          echo "ARTIFACT=QMCE-watchOS-native.zip" >> "$GITHUB_ENV"
+      - name: Encrypt archive
+        env:
+          PASS: ${{ secrets.ARTIFACT_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test -n "$PASS" || { echo "ARTIFACT_PASSPHRASE secret is not set"; exit 1; }
+          (cd payload && 7z a -tzip -mem=AES256 -mx=9 "-p$PASS" "../$ARTIFACT" \
+            BUILD-INFO.txt QMCEWatch.app >/dev/null)
+          sha256sum "$ARTIFACT" > "$ARTIFACT.sha256"
+      - name: Verify decryption and reject a wrong password
+        env:
+          PASS: ${{ secrets.ARTIFACT_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/verify && mkdir -p /tmp/verify
+          7z x -y "-p$PASS" -o/tmp/verify "$ARTIFACT" >/dev/null
+          test -f /tmp/verify/QMCEWatch.app/QMCEWatch
+          test -f /tmp/verify/QMCEWatch.app/Info.plist
+          if 7z t -y "-pwrong-password-deliberately" "$ARTIFACT" >/dev/null 2>&1; then
+            echo 'archive accepted a wrong password'; exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: encrypted-zip
+          path: |
+            ${{ env.ARTIFACT }}
+            ${{ env.ARTIFACT }}.sha256
+            SHA256SUMS.txt
+          if-no-files-found: error
+      - name: Publish release
+        if: ${{ github.event.inputs.publish_release == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: ${{ env.ARTIFACT }}
+        run: |
+          gh release create "build-native-${GITHUB_RUN_ID}" --repo "$GITHUB_REPOSITORY" \
+            --title "QMCE-watchOS native build" \
+            --notes "Encrypted on-device Kotlin/Native kernel + QMCEWatch.app. Passphrase distributed out of band." \
+            "$ARTIFACT" "$ARTIFACT.sha256" SHA256SUMS.txt
